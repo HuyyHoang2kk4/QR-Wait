@@ -4,19 +4,28 @@
 .env.*.local
 
 # Backend (Java / Maven / IntelliJ)
-Backend/target/
+srcs/Backend/target/
+**/target/
 *.jar
 *.war
 .idea/
+**/.idea/
 *.iml
 out/
+uploads/
+srcs/Backend/uploads/
+data/uploads/*
+!data/uploads/.gitkeep
 
 # Frontend (Node / Vite)
-Frontend/node_modules/
-Frontend/dist/
-Frontend/.vite/
+srcs/Frontend/node_modules/
+srcs/Frontend/dist/
+srcs/Frontend/.vite/
+**/node_modules/
+**/dist/
+**/.vite/
 
-# OS & Logs
+# Runtime OS & Logs
 .DS_Store
 Thumbs.db
 *.log
