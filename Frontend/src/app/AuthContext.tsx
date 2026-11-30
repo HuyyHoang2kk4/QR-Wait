@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useState } from 'react';
 import { UserSummary } from '../lib/types';
+import { axiosClient } from '../lib/axiosClient';
 
 interface AuthContextValue {
   user: UserSummary | null;
@@ -24,6 +25,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   const logout = () => {
+    const refreshToken = localStorage.getItem('qrwait_refresh_token');
+    if (refreshToken) {
+      axiosClient.post('/auth/logout', { refreshToken }).catch(() => undefined);
+    }
     localStorage.removeItem('qrwait_access_token');
     localStorage.removeItem('qrwait_refresh_token');
     localStorage.removeItem('qrwait_user');

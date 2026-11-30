@@ -1,4 +1,5 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { QRCodeSVG } from 'qrcode.react';
 import {
   Printer,
@@ -9,27 +10,26 @@ import {
   ShieldCheck,
   AlertTriangle,
   QrCode,
+  ExternalLink,
 } from 'lucide-react';
 import { DashboardLayout } from '../../components/layout/DashboardLayout';
+import { useBranchSelection } from '../../lib/useBranchSelection';
+import { axiosClient, extractApiError } from '../../lib/axiosClient';
+import { ApiResponse, QrRotateResponse, QueueDto } from '../../lib/types';
 
 type QrTab = 'poster' | 'rotate' | 'gps';
 
-export interface QrQueueOption {
-  id: string;
-  name: string;
-  prefix: string;
-  qrToken: string;
-  rotateQrOnSession: boolean;
-}
-
 /**
- * SCR-09: QR Studio & Chong gian lan
- * Tham chieu: Design/Stitch/SCR-09_QR_Studio.html & SRS v1.2 (Doi QR thu cong/theo ca + GPS Radius 30-500m)
+ * SCR-09: QR Studio & Chong gian lan (FR-007, FR-012, FR-013)
  */
 export function QrStudioPage() {
+  const [searchParams] = useSearchParams();
+  const { branches, selectedBranch, selectedBranchId, setSelectedBranchId, reloadBranches } =
+    useBranchSelection();
+
   const [activeTab, setActiveTab] = useState<QrTab>('poster');
-  const [queues] = useState<QrQueueOption[]>([]);
-  const [selectedQueueId, setSelectedQueueId] = useState('');
+  const [queues, setQueues] = useState<QueueDto[]>([]);
+  const [selectedQueueId, setSelectedQueueId] = useState(() => searchParams.get('queueId') || '');
   const [paperSize, setPaperSize] = useState<'A4' | 'A5' | 'DESK'>('A4');
   const [accentColor, setAccentColor] = useState('#4F46E5');
   const [headline, setHeadline] = useState('Quét mã để lấy số thứ tự');
@@ -37,14 +37,87 @@ export function QrStudioPage() {
   const [isGeoEnabled, setIsGeoEnabled] = useState(false);
   const [gpsRadius, setGpsRadius] = useState(100);
   const [showRotateConfirm, setShowRotateConfirm] = useState(false);
+  const [feedback, setFeedback] = useState<string | null>(null);
+
+  const loadQueues = useCallback(async () => {
+    if (!selectedBranchId) {
+      setQueues([]);
+      return;
+    }
+    const res = await axiosClient.get<ApiResponse<QueueDto[]>>(`/branches/${selectedBranchId}/queues`);
+    const list = res.data.data;
+    setQueues(list);
+    setSelectedQueueId((prev) => (list.some((q) => q.id === prev) ? prev : list[0]?.id || ''));
+  }, [selectedBranchId]);
+
+  useEffect(() => {
+    loadQueues().catch(() => undefined);
+  }, [loadQueues]);
+
+  useEffect(() => {
+    if (selectedBranch) {
+      setIsGeoEnabled(selectedBranch.isGeoEnabled);
+      setGpsRadius(selectedBranch.gpsRadiusMeters);
+    }
+  }, [selectedBranch]);
 
   const selectedQueue = queues.find((q) => q.id === selectedQueueId) ?? queues[0] ?? null;
   const checkinUrl = selectedQueue ? `${window.location.origin}/c/${selectedQueue.qrToken}` : null;
 
+  const handleDownloadPoster = async (format: 'pdf' | 'png') => {
+    if (!selectedQueue) return;
+    setFeedback(null);
+    try {
+      const res = await axiosClient.get(`/queues/${selectedQueue.id}/qr/poster`, {
+        params: { format, paper: paperSize, accentColor },
+        responseType: 'blob',
+      });
+      const url = URL.createObjectURL(res.data as Blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `qr-poster-${selectedQueue.prefix}-${paperSize}.${format}`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setFeedback(extractApiError(err).message);
+    }
+  };
+
+  const handleRotateQr = async () => {
+    if (!selectedQueue) return;
+    setFeedback(null);
+    try {
+      await axiosClient.post<ApiResponse<QrRotateResponse>>(`/queues/${selectedQueue.id}/qr/rotate`);
+      setShowRotateConfirm(false);
+      setFeedback('Đã cấp mã QR mới. Mã QR cũ đã bị vô hiệu hóa ngay lập tức.');
+      await loadQueues();
+    } catch (err) {
+      setFeedback(extractApiError(err).message);
+    }
+  };
+
+  const handleSaveGeo = async () => {
+    if (!selectedBranchId) return;
+    setFeedback(null);
+    try {
+      await axiosClient.patch(`/branches/${selectedBranchId}/geo`, {
+        isGeoEnabled,
+        gpsRadiusMeters: gpsRadius,
+      });
+      await reloadBranches();
+      setFeedback('Đã lưu cấu hình bảo vệ vị trí GPS.');
+    } catch (err) {
+      setFeedback(extractApiError(err).message);
+    }
+  };
+
   return (
-    <DashboardLayout>
+    <DashboardLayout
+      branches={branches}
+      selectedBranchId={selectedBranchId}
+      onBranchChange={setSelectedBranchId}
+    >
       <div className="flex flex-col gap-6">
-        {/* Header */}
         <div>
           <h1 className="font-display text-2xl lg:text-3xl font-bold tracking-tight">
             QR Studio &amp; Chống gian lận
@@ -54,7 +127,12 @@ export function QrStudioPage() {
           </p>
         </div>
 
-        {/* 3 Feature Tabs */}
+        {feedback && (
+          <div className="rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50 dark:bg-indigo-950/40 px-4 py-3 text-xs font-medium text-indigo-700 dark:text-indigo-300">
+            {feedback}
+          </div>
+        )}
+
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-2">
           {[
             {
@@ -104,7 +182,6 @@ export function QrStudioPage() {
           })}
         </div>
 
-        {/* Tab 1: Static Posters */}
         {activeTab === 'poster' && (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
             <div className="lg:col-span-5 space-y-5">
@@ -125,6 +202,17 @@ export function QrStudioPage() {
                     ))
                   )}
                 </select>
+                {checkinUrl && (
+                  <a
+                    href={checkinUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1.5 text-xs font-semibold text-indigo-600 hover:underline"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" />
+                    <span>Mở thử trang Khách Check-in: {checkinUrl}</span>
+                  </a>
+                )}
               </div>
 
               <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-3">
@@ -183,12 +271,11 @@ export function QrStudioPage() {
               </div>
             </div>
 
-            {/* Live A4 Preview */}
             <div className="lg:col-span-7 flex flex-col gap-4">
               <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900/60 p-6 flex justify-center">
                 <div className="w-full max-w-[380px] aspect-[1/1.414] bg-white text-slate-900 rounded-2xl border border-slate-200 shadow-md p-6 flex flex-col justify-between text-center">
                   <div className="flex items-center justify-between text-xs font-semibold">
-                    <span>QR-Wait</span>
+                    <span>{selectedBranch?.name || 'QR-Wait'}</span>
                     <span className="text-slate-400">{paperSize}</span>
                   </div>
 
@@ -218,14 +305,18 @@ export function QrStudioPage() {
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <button
                   type="button"
-                  className="h-11 rounded-xl bg-indigo-600 text-white text-sm font-semibold flex items-center justify-center gap-2 hover:bg-indigo-700"
+                  disabled={!selectedQueue}
+                  onClick={() => handleDownloadPoster('pdf')}
+                  className="h-11 rounded-xl bg-indigo-600 text-white text-sm font-semibold flex items-center justify-center gap-2 hover:bg-indigo-700 disabled:opacity-50"
                 >
                   <FileDown className="h-4 w-4" />
                   <span>Tải PDF in ấn (300 DPI)</span>
                 </button>
                 <button
                   type="button"
-                  className="h-11 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm font-semibold flex items-center justify-center gap-2"
+                  disabled={!selectedQueue}
+                  onClick={() => handleDownloadPoster('png')}
+                  className="h-11 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm font-semibold flex items-center justify-center gap-2 disabled:opacity-50"
                 >
                   <ImageIcon className="h-4 w-4 text-indigo-600" />
                   <span>Tải ảnh PNG sắc nét</span>
@@ -235,19 +326,19 @@ export function QrStudioPage() {
           </div>
         )}
 
-        {/* Tab 2: Rotate QR */}
         {activeTab === 'rotate' && (
           <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 max-w-2xl space-y-5">
             <div>
               <h2 className="font-display text-lg font-bold">Đổi mã QR mới (Thủ công / Theo Ca)</h2>
               <p className="text-xs text-slate-500 mt-1 leading-relaxed">
-                Mặc định mỗi hàng chờ giữ nguyên 1 mã QR cố định để tiện in poster. Khi bấm đổi mã QR mới, mã cũ trên giấy in hoặc ảnh chụp trước đó sẽ mất hiệu lực ngay lập tức và TV Display tự cập nhật mã mới.
+                Khi bấm đổi mã QR mới cho <strong>{selectedQueue?.name || 'hàng chờ'}</strong>, mã cũ sẽ mất hiệu lực ngay lập tức (HTTP 410) và màn hình TV sẽ cập nhật mã mới.
               </p>
             </div>
             <button
               type="button"
+              disabled={!selectedQueue}
               onClick={() => setShowRotateConfirm(true)}
-              className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700"
+              className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
             >
               <RefreshCw className="h-4 w-4" />
               <span>Đổi mã QR mới</span>
@@ -255,7 +346,6 @@ export function QrStudioPage() {
           </div>
         )}
 
-        {/* Tab 3: GPS Radius */}
         {activeTab === 'gps' && (
           <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 max-w-2xl space-y-5">
             <div className="flex items-center justify-between">
@@ -295,7 +385,9 @@ export function QrStudioPage() {
 
             <button
               type="button"
-              className="rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700"
+              disabled={!selectedBranchId}
+              onClick={handleSaveGeo}
+              className="rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
             >
               Lưu cấu hình GPS
             </button>
@@ -323,7 +415,7 @@ export function QrStudioPage() {
               </button>
               <button
                 type="button"
-                onClick={() => setShowRotateConfirm(false)}
+                onClick={handleRotateQr}
                 className="px-4 py-2 rounded-lg bg-indigo-600 text-white text-xs font-semibold"
               >
                 Xác nhận đổi mã

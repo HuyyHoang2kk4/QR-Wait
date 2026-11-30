@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   UserPlus,
@@ -18,38 +18,88 @@ import {
 } from 'lucide-react';
 import { ThemeToggle } from '../../components/ui/ThemeToggle';
 import { TicketBadge } from '../../components/ui/TicketBadge';
-import { TicketStatus } from '../../lib/types';
-
-export interface StaffTicketItem {
-  id: string;
-  ticketNumber: string;
-  displayName: string;
-  partySize: number;
-  notes: string | null;
-  isWalkin: boolean;
-  status: TicketStatus;
-  recallCount: number;
-  isAcknowledged: boolean;
-  calledAt: string | null;
-  cancelScheduledAt: string | null;
-}
+import { useAuth } from '../../app/AuthContext';
+import { useWebSocket } from '../../app/WebSocketProvider';
+import { axiosClient, extractApiError } from '../../lib/axiosClient';
+import { useBranchSelection } from '../../lib/useBranchSelection';
+import { ApiResponse, CounterDto, QueueDto, StaffQueueStateDto, TicketStaffDto } from '../../lib/types';
 
 /**
- * SCR-05: Bang dieu khien Nhan vien 1 cham (Staff Panel)
- * Tham chieu: Design/Stitch/SCR-05_Staff_Calling_Panel.html (Ban Redesign sach se)
+ * SCR-05: Bang dieu khien Nhan vien 1 cham (FR-024..030, FR-032)
  * Dong ho 2 phut chi bao truc quan, KHONG khoa thao tac Vang mat / Goi tiep theo (BRL-011).
  */
 export function StaffPanelPage() {
-  const [selectedCounterName] = useState<string | null>(null);
-  const [queueName] = useState<string | null>(null);
-  const [currentTicket] = useState<StaffTicketItem | null>(null);
-  const [waitingList] = useState<StaffTicketItem[]>([]);
-  const [noshowList] = useState<StaffTicketItem[]>([]);
+  const { user, logout } = useAuth();
+  const { connected, subscribe } = useWebSocket();
+  const { branches, selectedBranchId, setSelectedBranchId } = useBranchSelection();
+
+  const [queues, setQueues] = useState<QueueDto[]>([]);
+  const [counters, setCounters] = useState<CounterDto[]>([]);
+  const [selectedQueueId, setSelectedQueueId] = useState('');
+  const [selectedCounterId, setSelectedCounterId] = useState('');
+  const [state, setState] = useState<StaffQueueStateDto | null>(null);
   const [activeTab, setActiveTab] = useState<'waiting' | 'noshow'>('waiting');
+  const [feedback, setFeedback] = useState<string | null>(null);
+  const [busyAction, setBusyAction] = useState(false);
+
   const [walkinOpen, setWalkinOpen] = useState(false);
-  const [walkinName, setWalkinName] = useState('');
-  const [walkinPartySize, setWalkinPartySize] = useState(2);
+  const [transferOpen, setTransferOpen] = useState(false);
+  const [targetCounterId, setTargetCounterId] = useState('');
+  const [targetQueueId, setTargetQueueId] = useState('');
+  const [transferReason, setTransferReason] = useState('');
   const [elapsedCallSec, setElapsedCallSec] = useState(0);
+
+  useEffect(() => {
+    if (!selectedBranchId) {
+      setQueues([]);
+      setCounters([]);
+      return;
+    }
+    Promise.all([
+      axiosClient.get<ApiResponse<QueueDto[]>>(`/branches/${selectedBranchId}/queues`),
+      axiosClient.get<ApiResponse<CounterDto[]>>(`/branches/${selectedBranchId}/counters`),
+    ])
+      .then(([qRes, cRes]) => {
+        const qList = qRes.data.data;
+        const cList = cRes.data.data.filter((c) => c.isActive);
+        setQueues(qList);
+        setCounters(cList);
+        setSelectedQueueId((prev) => (qList.some((q) => q.id === prev) ? prev : qList[0]?.id || ''));
+        setSelectedCounterId((prev) => (cList.some((c) => c.id === prev) ? prev : cList[0]?.id || ''));
+      })
+      .catch(() => undefined);
+  }, [selectedBranchId]);
+
+  const loadState = useCallback(async () => {
+    if (!selectedQueueId) {
+      setState(null);
+      return;
+    }
+    const res = await axiosClient.get<ApiResponse<StaffQueueStateDto>>(`/staff/queues/${selectedQueueId}/state`, {
+      params: selectedCounterId ? { counterId: selectedCounterId } : undefined,
+    });
+    setState(res.data.data);
+  }, [selectedQueueId, selectedCounterId]);
+
+  useEffect(() => {
+    loadState().catch(() => undefined);
+  }, [loadState]);
+
+  useEffect(() => {
+    if (!selectedBranchId) return;
+    return subscribe(`/topic/staff/${selectedBranchId}`, (payload) => {
+      const msg = payload as { type?: string; revokedUserId?: string } | null;
+      if (msg?.type === 'STAFF_USER_REVOKED' && msg.revokedUserId === user?.id) {
+        logout();
+        return;
+      }
+      loadState().catch(() => undefined);
+    });
+  }, [selectedBranchId, subscribe, loadState, user?.id, logout]);
+
+  const currentTicket: TicketStaffDto | null = state?.currentCounterTicket ?? null;
+  const waitingList = state?.waitingList ?? [];
+  const noshowList = state?.noshowList ?? [];
 
   useEffect(() => {
     if (!currentTicket?.calledAt || currentTicket.status !== 'CALLED') {
@@ -72,66 +122,146 @@ export function StaffPanelPage() {
   ).padStart(2, '0')}`;
 
   const nextWaiting = waitingList[0] ?? null;
+  const selectedCounter = counters.find((c) => c.id === selectedCounterId) ?? null;
 
-  const handleWalkinSubmit = (e: React.FormEvent) => {
+  const runAction = async (fn: () => Promise<unknown>) => {
+    setFeedback(null);
+    setBusyAction(true);
+    try {
+      await fn();
+      await loadState();
+    } catch (err) {
+      setFeedback(extractApiError(err).message);
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleCallNext = () => {
+    if (!selectedQueueId || !selectedCounterId) {
+      setFeedback('Vui lòng chọn Hàng chờ và Quầy phục vụ trước khi gọi.');
+      return;
+    }
+    return runAction(() =>
+      axiosClient.post(`/staff/queues/${selectedQueueId}/call-next`, { counterId: selectedCounterId }),
+    );
+  };
+
+  const handleTicketAction = (
+    ticket: TicketStaffDto,
+    action: 'serve' | 'recall' | 'noshow' | 'complete' | 'restore',
+  ) =>
+    runAction(() =>
+      axiosClient.post(`/staff/tickets/${ticket.id}/${action}`, { version: ticket.version }),
+    );
+
+  const openTransferModal = () => {
+    setTargetCounterId(counters.find((c) => c.id !== selectedCounterId)?.id || '');
+    setTargetQueueId('');
+    setTransferReason('');
+    setTransferOpen(true);
+  };
+
+  const handleTransferSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    // TODO: Ket noi POST /api/v1/staff/queues/{queueId}/walkin
-    setWalkinOpen(false);
-    setWalkinName('');
+    if (!currentTicket) return;
+    runAction(async () => {
+      await axiosClient.post(`/staff/tickets/${currentTicket.id}/transfer`, {
+        targetCounterId: targetCounterId || null,
+        targetQueueId: targetQueueId || null,
+        reason: transferReason.trim() || null,
+        version: currentTicket.version,
+      });
+      setTransferOpen(false);
+    });
   };
 
   return (
     <div className="min-h-screen bg-[#F9FAFB] dark:bg-[#0F172A] text-gray-900 dark:text-slate-100 flex flex-col">
-      {/* Sleek Linear/Stripe Header */}
-      <header className="sticky top-0 z-40 h-14 bg-white dark:bg-slate-900 border-b border-gray-200 dark:border-slate-800 px-4 sm:px-6 flex items-center justify-between">
-        <div className="flex items-center gap-4">
-          <div className="flex items-center gap-2.5">
+      <header className="sticky top-0 z-40 h-14 bg-white dark:bg-slate-900 border-b border-gray-200 dark:border-slate-800 px-4 sm:px-6 flex items-center justify-between gap-3">
+        <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2">
             <div className="w-7 h-7 rounded-md bg-indigo-600 flex items-center justify-center text-white font-mono font-bold text-sm">
               Q
             </div>
-            <div className="flex items-baseline gap-2">
-              <span className="font-bold text-sm tracking-tight">QR-Wait</span>
-              <span className="text-xs text-gray-400">/</span>
-              <span className="text-xs text-gray-500 dark:text-slate-400 font-medium">Quầy gọi số</span>
-            </div>
+            <span className="font-bold text-sm tracking-tight hidden sm:inline">QR-Wait</span>
           </div>
-          <Link
-            to="/dashboard"
-            className="hidden md:inline-flex items-center gap-1.5 text-xs font-medium text-gray-500 hover:text-gray-900 dark:hover:text-white px-2.5 py-1 rounded-md hover:bg-gray-100 dark:hover:bg-slate-800"
-          >
-            <LayoutDashboard className="h-3.5 w-3.5" />
-            <span>Dashboard</span>
-          </Link>
+          {user?.role !== 'STAFF' && (
+            <Link
+              to="/dashboard"
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-gray-500 hover:text-gray-900 dark:hover:text-white px-2.5 py-1 rounded-md hover:bg-gray-100 dark:hover:bg-slate-800"
+            >
+              <LayoutDashboard className="h-3.5 w-3.5" />
+              <span>Dashboard</span>
+            </Link>
+          )}
         </div>
 
-        <div className="flex items-center gap-3">
-          <button
-            type="button"
-            className="flex items-center gap-2 bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 px-2.5 py-1 rounded-md text-xs font-medium"
+        <div className="flex items-center gap-2">
+          <select
+            value={selectedBranchId}
+            onChange={(e) => setSelectedBranchId(e.target.value)}
+            className="h-8 px-2 rounded-md border border-gray-200 dark:border-slate-700 bg-gray-50 dark:bg-slate-800 text-xs font-medium"
           >
+            {branches.map((b) => (
+              <option key={b.id} value={b.id}>
+                {b.name}
+              </option>
+            ))}
+          </select>
+
+          <select
+            value={selectedQueueId}
+            onChange={(e) => setSelectedQueueId(e.target.value)}
+            className="h-8 px-2 rounded-md border border-gray-200 dark:border-slate-700 bg-gray-50 dark:bg-slate-800 text-xs font-medium"
+          >
+            {queues.length === 0 ? (
+              <option value="">Chưa có hàng chờ</option>
+            ) : (
+              queues.map((q) => (
+                <option key={q.id} value={q.id}>
+                  [{q.prefix}] {q.name}
+                </option>
+              ))
+            )}
+          </select>
+
+          <div className="flex items-center gap-1.5 bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 px-2 py-1 rounded-md text-xs font-medium">
             <Store className="h-3.5 w-3.5 text-indigo-600" />
-            <span>{selectedCounterName || 'Chưa chọn quầy'}</span>
-          </button>
+            <select
+              value={selectedCounterId}
+              onChange={(e) => setSelectedCounterId(e.target.value)}
+              className="bg-transparent focus:outline-none text-xs font-medium"
+            >
+              {counters.length === 0 ? (
+                <option value="">Chưa có quầy</option>
+              ) : (
+                counters.map((c) => (
+                  <option key={c.id} value={c.id} className="bg-white dark:bg-slate-900">
+                    {c.name}
+                  </option>
+                ))
+              )}
+            </select>
+          </div>
           <ThemeToggle />
         </div>
       </header>
 
-      {/* Main Content */}
       <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-6 pb-28 flex flex-col gap-6">
-        {/* Sub-header Toolbar */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div>
             <div className="flex items-center gap-2">
               <h1 className="text-base font-semibold tracking-tight">
-                {queueName || 'Chưa chọn hàng chờ'}
+                {state?.queueName || 'Chưa chọn hàng chờ'}
               </h1>
               <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-[11px] font-medium bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-                Sẵn sàng đồng bộ
+                <span className={`w-1.5 h-1.5 rounded-full ${connected ? 'bg-emerald-500' : 'bg-amber-500'}`} />
+                {connected ? 'Đang đồng bộ realtime' : 'Đang kết nối lại...'}
               </span>
             </div>
             <p className="text-xs text-gray-500 mt-0.5">
-              {selectedCounterName || 'Vui lòng chọn quầy trực'} • {waitingList.length} nhóm đang đợi
+              {selectedCounter?.name || 'Vui lòng chọn quầy trực'} • {waitingList.length} nhóm đang đợi
             </p>
           </div>
 
@@ -145,7 +275,12 @@ export function StaffPanelPage() {
           </button>
         </div>
 
-        {/* Hero Active Ticket Card */}
+        {feedback && (
+          <div className="rounded-xl border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 px-4 py-3 text-xs font-medium text-rose-700 dark:text-rose-300">
+            {feedback}
+          </div>
+        )}
+
         <section className="bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-800 rounded-xl p-5 sm:p-6 shadow-xs">
           {currentTicket ? (
             <>
@@ -176,7 +311,6 @@ export function StaffPanelPage() {
                   </div>
                 </div>
 
-                {/* 2-Min Non-blocking Timer & Arrival Sync Badge */}
                 <div className="flex sm:flex-col items-start sm:items-end gap-2">
                   {currentTicket.isAcknowledged && (
                     <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs font-medium">
@@ -184,51 +318,69 @@ export function StaffPanelPage() {
                       <span>Khách báo đã tới</span>
                     </div>
                   )}
-                  <div
-                    className={`text-xs font-medium ${
-                      isOverTwoMin ? 'text-rose-600 font-semibold' : 'text-gray-500'
-                    }`}
-                  >
-                    {isOverTwoMin ? 'Đã quá 2 phút chưa thấy khách' : 'Đang chờ ra quầy:'}{' '}
-                    <span className="font-mono font-semibold">{timerFormatted}</span> / 02:00
-                  </div>
+                  {currentTicket.status === 'CALLED' && (
+                    <div
+                      className={`text-xs font-medium ${
+                        isOverTwoMin ? 'text-rose-600 font-semibold' : 'text-gray-500'
+                      }`}
+                    >
+                      {isOverTwoMin ? 'Đã quá 2 phút chưa thấy khách' : 'Đang chờ ra quầy:'}{' '}
+                      <span className="font-mono font-semibold">{timerFormatted}</span> / 02:00
+                    </div>
+                  )}
                 </div>
               </div>
 
-              {/* Action Buttons (Never locked by 2-min timer) */}
               <div className="pt-4 flex flex-wrap items-center gap-2.5">
+                {currentTicket.status === 'CALLED' && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={busyAction}
+                      onClick={() => handleTicketAction(currentTicket, 'serve')}
+                      className="flex-1 sm:flex-initial h-10 px-5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-xs tracking-wide flex items-center justify-center gap-2 disabled:opacity-50"
+                    >
+                      <Play className="h-4 w-4" />
+                      <span>BẮT ĐẦU PHỤC VỤ</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyAction || currentTicket.recallCount >= 3}
+                      onClick={() => handleTicketAction(currentTicket, 'recall')}
+                      className="h-10 px-4 rounded-lg bg-white dark:bg-slate-800 border border-gray-200 dark:border-slate-700 text-xs font-medium flex items-center gap-2 disabled:opacity-50"
+                    >
+                      <BellRing className="h-4 w-4 text-gray-500" />
+                      <span>Gọi lại ({currentTicket.recallCount}/3)</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyAction}
+                      onClick={() => handleTicketAction(currentTicket, 'noshow')}
+                      className="h-10 px-4 rounded-lg bg-white dark:bg-slate-800 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-400 text-xs font-medium flex items-center gap-2 disabled:opacity-50"
+                    >
+                      <UserX className="h-4 w-4" />
+                      <span>Vắng mặt</span>
+                    </button>
+                  </>
+                )}
+
+                {currentTicket.status === 'SERVING' && (
+                  <button
+                    type="button"
+                    disabled={busyAction}
+                    onClick={() => handleTicketAction(currentTicket, 'complete')}
+                    className="h-10 px-5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center gap-2 disabled:opacity-50"
+                  >
+                    <CheckCircle2 className="h-4 w-4" />
+                    <span>Hoàn tất phục vụ</span>
+                  </button>
+                )}
+
                 <button
                   type="button"
-                  className="flex-1 sm:flex-initial h-10 px-5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-xs tracking-wide flex items-center justify-center gap-2"
-                >
-                  <Play className="h-4 w-4" />
-                  <span>BẮT ĐẦU PHỤC VỤ</span>
-                </button>
-                <button
-                  type="button"
-                  className="h-10 px-4 rounded-lg bg-white dark:bg-slate-800 border border-gray-200 dark:border-slate-700 text-xs font-medium flex items-center gap-2"
-                >
-                  <BellRing className="h-4 w-4 text-gray-500" />
-                  <span>Gọi lại ({currentTicket.recallCount}/3)</span>
-                </button>
-                <button
-                  type="button"
-                  className="h-10 px-4 rounded-lg bg-white dark:bg-slate-800 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-400 text-xs font-medium flex items-center gap-2"
-                >
-                  <UserX className="h-4 w-4" />
-                  <span>Vắng mặt</span>
-                </button>
-                <button
-                  type="button"
-                  className="h-10 px-4 rounded-lg bg-white dark:bg-slate-800 border border-gray-200 dark:border-slate-700 text-xs font-medium flex items-center gap-2"
-                >
-                  <CheckCircle2 className="h-4 w-4 text-emerald-600" />
-                  <span>Hoàn tất</span>
-                </button>
-                <button
-                  type="button"
-                  title="Chuyển sang quầy khác"
-                  className="w-10 h-10 rounded-lg bg-white dark:bg-slate-800 border border-gray-200 dark:border-slate-700 text-gray-500 flex items-center justify-center ml-auto"
+                  title="Chuyển sang quầy hoặc hàng chờ khác"
+                  onClick={openTransferModal}
+                  className="w-10 h-10 rounded-lg bg-white dark:bg-slate-800 border border-gray-200 dark:border-slate-700 text-gray-500 flex items-center justify-center ml-auto hover:bg-gray-50 dark:hover:bg-slate-700"
                 >
                   <ArrowLeftRight className="h-4 w-4" />
                 </button>
@@ -240,7 +392,7 @@ export function StaffPanelPage() {
                 Trạng thái Quầy trực
               </div>
               <p className="text-sm font-semibold text-slate-700 dark:text-slate-200">
-                Hiện tại chưa có khách hàng đang gọi hoặc đang phục vụ
+                Hiện tại chưa có khách hàng đang gọi hoặc đang phục vụ tại quầy này
               </p>
               <p className="text-xs text-slate-500">
                 Bấm nút <strong>"GỌI TIẾP THEO"</strong> ở thanh dưới cùng để mời lượt vé kế tiếp theo thứ tự FIFO.
@@ -249,7 +401,6 @@ export function StaffPanelPage() {
           )}
         </section>
 
-        {/* Waitlist & No-Show Tabs */}
         <section className="bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-800 rounded-xl overflow-hidden shadow-xs">
           <div className="px-5 pt-3.5 border-b border-gray-200 dark:border-slate-800 flex items-center justify-between flex-wrap gap-2">
             <div className="flex items-center gap-6">
@@ -304,10 +455,13 @@ export function StaffPanelPage() {
                         <div className="flex items-center gap-2">
                           <span className="text-xs font-semibold">{item.displayName}</span>
                           <span className="text-xs text-gray-500">• {item.partySize} người</span>
-                          <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-gray-100 dark:bg-slate-800 text-gray-600 dark:text-slate-300">
-                            {item.isWalkin ? 'Walk-in' : 'Online QR'}
-                          </span>
+                          {item.isRestored && (
+                            <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-100 text-amber-800">
+                              Ưu tiên phục hồi
+                            </span>
+                          )}
                         </div>
+                        {item.notes && <div className="text-[11px] text-gray-500 mt-0.5">{item.notes}</div>}
                       </div>
                     </div>
                   </div>
@@ -333,7 +487,9 @@ export function StaffPanelPage() {
                   </div>
                   <button
                     type="button"
-                    className="h-8 px-3.5 rounded-md border border-gray-200 dark:border-slate-700 text-xs font-medium flex items-center gap-1"
+                    disabled={busyAction}
+                    onClick={() => handleTicketAction(item, 'restore')}
+                    className="h-8 px-3.5 rounded-md border border-gray-200 dark:border-slate-700 text-xs font-medium flex items-center gap-1 hover:bg-gray-50 dark:hover:bg-slate-800"
                   >
                     <RotateCcw className="h-3.5 w-3.5" />
                     <span>Phục hồi vé</span>
@@ -349,7 +505,6 @@ export function StaffPanelPage() {
         </section>
       </main>
 
-      {/* Sticky Bottom Calling Bar */}
       <aside className="fixed bottom-0 left-0 right-0 z-40 bg-white/95 dark:bg-slate-900/95 backdrop-blur border-t border-gray-200 dark:border-slate-800 px-4 sm:px-6 py-2.5">
         <div className="max-w-6xl mx-auto flex items-center justify-between gap-4">
           <div className="flex items-center gap-3">
@@ -378,7 +533,9 @@ export function StaffPanelPage() {
 
           <button
             type="button"
-            className="h-11 px-6 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-xs tracking-wide uppercase transition-all shadow-xs flex items-center gap-2 whitespace-nowrap"
+            disabled={busyAction || !nextWaiting || !selectedCounterId}
+            onClick={handleCallNext}
+            className="h-11 px-6 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-xs tracking-wide uppercase transition-all shadow-xs flex items-center gap-2 whitespace-nowrap disabled:opacity-50"
           >
             <Megaphone className="h-4 w-4" />
             <span>{nextWaiting ? `GỌI TIẾP THEO (#${nextWaiting.ticketNumber})` : 'GỌI TIẾP THEO'}</span>
@@ -387,66 +544,103 @@ export function StaffPanelPage() {
         </div>
       </aside>
 
-      {/* Walk-in Modal */}
-      {walkinOpen && (
+      {transferOpen && currentTicket && (
         <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
           <div className="w-full max-w-sm rounded-xl border border-gray-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-xl">
             <div className="flex items-center justify-between mb-4">
-              <div className="flex items-center gap-2">
-                <UserPlus className="h-4 w-4 text-indigo-600" />
-                <h2 className="text-sm font-semibold">Thêm khách Walk-in</h2>
-              </div>
-              <button type="button" onClick={() => setWalkinOpen(false)} className="text-gray-400 hover:text-gray-600">
+              <h2 className="text-sm font-semibold">Điều chuyển vé #{currentTicket.ticketNumber}</h2>
+              <button type="button" onClick={() => setTransferOpen(false)} className="text-gray-400">
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <form onSubmit={handleWalkinSubmit} className="space-y-3.5">
+            <form onSubmit={handleTransferSubmit} className="space-y-3">
               <div>
-                <label className="block text-xs font-medium mb-1">Tên khách hàng *</label>
-                <input
-                  type="text"
-                  required
-                  value={walkinName}
-                  onChange={(e) => setWalkinName(e.target.value)}
-                  placeholder="Nhập tên hoặc đặc điểm nhận dạng..."
-                  className="w-full h-9 px-3 rounded-md border border-gray-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs"
-                />
+                <label className="block text-xs font-medium mb-1">Chuyển sang Quầy khác</label>
+                <select
+                  value={targetCounterId}
+                  onChange={(e) => {
+                    setTargetCounterId(e.target.value);
+                    if (e.target.value) setTargetQueueId('');
+                  }}
+                  className="w-full h-9 px-2.5 rounded-md border border-gray-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs"
+                >
+                  <option value="">-- Không đổi quầy --</option>
+                  {counters.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
               </div>
               <div>
-                <label className="block text-xs font-medium mb-1">Số lượng khách</label>
-                <div className="grid grid-cols-4 gap-1.5">
-                  {[1, 2, 3, 5].map((n) => (
-                    <button
-                      key={n}
-                      type="button"
-                      onClick={() => setWalkinPartySize(n)}
-                      className={`h-8 rounded text-xs font-medium border ${
-                        walkinPartySize === n
-                          ? 'bg-indigo-600 text-white border-indigo-600'
-                          : 'border-gray-200 dark:border-slate-700'
-                      }`}
-                    >
-                      {n === 5 ? '5+' : n}
-                    </button>
-                  ))}
-                </div>
+                <label className="block text-xs font-medium mb-1">Hoặc chuyển sang Hàng chờ khác</label>
+                <select
+                  value={targetQueueId}
+                  onChange={(e) => {
+                    setTargetQueueId(e.target.value);
+                    if (e.target.value) setTargetCounterId('');
+                  }}
+                  className="w-full h-9 px-2.5 rounded-md border border-gray-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs"
+                >
+                  <option value="">-- Không đổi hàng chờ --</option>
+                  {queues
+                    .filter((q) => q.id !== selectedQueueId)
+                    .map((q) => (
+                      <option key={q.id} value={q.id}>
+                        [{q.prefix}] {q.name}
+                      </option>
+                    ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium mb-1">Lý do chuyển</label>
+                <input
+                  type="text"
+                  value={transferReason}
+                  onChange={(e) => setTransferReason(e.target.value)}
+                  placeholder="Khách đổi quầy / đi thêm người..."
+                  className="w-full h-9 px-3 rounded-md border border-gray-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs"
+                />
               </div>
               <div className="pt-2 flex gap-2">
                 <button
                   type="button"
-                  onClick={() => setWalkinOpen(false)}
+                  onClick={() => setTransferOpen(false)}
                   className="flex-1 h-9 rounded-md border border-gray-200 dark:border-slate-700 text-xs font-medium"
                 >
                   Hủy
                 </button>
-                <button
-                  type="submit"
-                  className="flex-1 h-9 rounded-md bg-indigo-600 text-white text-xs font-semibold"
-                >
-                  Lấy vé ngay
+                <button type="submit" className="flex-1 h-9 rounded-md bg-indigo-600 text-white text-xs font-semibold">
+                  Xác nhận chuyển
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {walkinOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
+          <div className="w-full max-w-sm rounded-xl border border-gray-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-xl space-y-3">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <UserPlus className="h-4 w-4 text-indigo-600" />
+                <h2 className="text-sm font-semibold">Thêm khách Walk-in (M9)</h2>
+              </div>
+              <button type="button" onClick={() => setWalkinOpen(false)} className="text-gray-400">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-500 leading-relaxed">
+              Tính năng tạo vé Walk-in thủ công thuộc phân hệ <strong>M9</strong> (hiện hệ thống đang mở hoàn chỉnh từ M1 đến M7).
+            </p>
+            <button
+              type="button"
+              onClick={() => setWalkinOpen(false)}
+              className="w-full h-9 rounded-md bg-indigo-600 text-white text-xs font-semibold"
+            >
+              Đã hiểu
+            </button>
           </div>
         </div>
       )}

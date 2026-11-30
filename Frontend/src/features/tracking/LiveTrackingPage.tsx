@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { useParams } from 'react-router-dom';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Link, useParams } from 'react-router-dom';
 import {
   QrCode,
   Hourglass,
@@ -14,37 +14,141 @@ import {
   AlertTriangle,
   QrCode as QrScannerIcon,
   ShieldCheck,
+  CheckCircle2,
 } from 'lucide-react';
 import { ThemeToggle } from '../../components/ui/ThemeToggle';
 import { TicketBadge } from '../../components/ui/TicketBadge';
-import { TicketStatus } from '../../lib/types';
+import { useWebSocket } from '../../app/WebSocketProvider';
+import { axiosClient, extractApiError } from '../../lib/axiosClient';
+import { getOrCreateDeviceToken } from '../../lib/deviceToken';
+import { ApiResponse, TicketDetailDto } from '../../lib/types';
 
-export interface LiveTicketView {
-  id: string;
-  branchName: string;
-  queueName: string;
-  ticketNumber: string;
-  displayName: string;
-  partySize: number;
-  status: TicketStatus;
-  counterName: string | null;
-  aheadCount: number;
-  estimatedWaitMinutes: number;
-  isAcknowledged: boolean;
-  remainingSeconds: number;
+function playAlertBeep() {
+  try {
+    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    const ctx = new AudioCtx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(880, ctx.currentTime);
+    gain.gain.setValueAtTime(0.15, ctx.currentTime);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + 0.25);
+  } catch {
+    // Browser autoplay policy may block until user interaction
+  }
 }
 
 /**
- * SCR-07 (a/b/c/d): Man hinh Ve cho Truc tiep cua Khach hang
- * Tham chieu: Design/Stitch/SCR-07a_Live_Tracking_WAITING.html .. SCR-07d_Live_Tracking_CANCELLED.html
- * Khong co du lieu ao: khi chua ket noi API Backend se hien trang thai cho du lieu sach se.
+ * SCR-07 (a/b/c/d): Man hinh Ve cho Truc tiep cua Khach hang (FR-020..023, FR-031)
  */
 export function LiveTrackingPage() {
   const { ticketId } = useParams<{ ticketId: string }>();
-  const [ticket] = useState<LiveTicketView | null>(null);
-  const [showCancelModal, setShowCancelModal] = useState(false);
+  const { connected, subscribe } = useWebSocket();
 
-  const renderBody = (t: LiveTicketView) => {
+  const [ticket, setTicket] = useState<TicketDetailDto | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [showCancelModal, setShowCancelModal] = useState(false);
+  const [remainingSeconds, setRemainingSeconds] = useState(0);
+  const [actionLoading, setActionLoading] = useState(false);
+  const prevStatusRef = useRef<string | null>(null);
+
+  const loadTicket = useCallback(async () => {
+    if (!ticketId) return;
+    try {
+      const res = await axiosClient.get<ApiResponse<TicketDetailDto>>(`/public/tickets/${ticketId}`, {
+        headers: { 'X-Device-Token': getOrCreateDeviceToken() },
+      });
+      const data = res.data.data;
+      if (prevStatusRef.current && prevStatusRef.current !== 'CALLED' && data.status === 'CALLED') {
+        playAlertBeep();
+        navigator.vibrate?.([200, 100, 200]);
+      }
+      prevStatusRef.current = data.status;
+      setTicket(data);
+      setErrorMsg(null);
+    } catch (err) {
+      setErrorMsg(extractApiError(err).message);
+    } finally {
+      setLoading(false);
+    }
+  }, [ticketId]);
+
+  useEffect(() => {
+    loadTicket().catch(() => undefined);
+  }, [loadTicket]);
+
+  useEffect(() => {
+    if (!ticketId) return;
+    return subscribe(`/topic/ticket/${ticketId}`, () => {
+      loadTicket().catch(() => undefined);
+    });
+  }, [ticketId, subscribe, loadTicket]);
+
+  useEffect(() => {
+    if (!ticket?.queueId) return;
+    return subscribe(`/topic/queue/${ticket.queueId}`, () => {
+      loadTicket().catch(() => undefined);
+    });
+  }, [ticket?.queueId, subscribe, loadTicket]);
+
+  useEffect(() => {
+    if (!ticket || ticket.status !== 'NO_SHOW' || !ticket.cancelScheduledAt) {
+      setRemainingSeconds(0);
+      return;
+    }
+    const serverOffsetMs = new Date(ticket.serverNow).getTime() - Date.now();
+    const targetMs = new Date(ticket.cancelScheduledAt).getTime();
+
+    const updateCountdown = () => {
+      const serverNowApprox = Date.now() + serverOffsetMs;
+      const diffSec = Math.max(0, Math.floor((targetMs - serverNowApprox) / 1000));
+      setRemainingSeconds(diffSec);
+    };
+    updateCountdown();
+    const id = setInterval(updateCountdown, 1000);
+    return () => clearInterval(id);
+  }, [ticket]);
+
+  const handleAckArrival = async () => {
+    if (!ticketId) return;
+    setActionLoading(true);
+    try {
+      const res = await axiosClient.post<ApiResponse<TicketDetailDto>>(
+        `/public/tickets/${ticketId}/ack`,
+        {},
+        { headers: { 'X-Device-Token': getOrCreateDeviceToken() } },
+      );
+      setTicket(res.data.data);
+    } catch (err) {
+      setErrorMsg(extractApiError(err).message);
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
+  const handleConfirmCancel = async () => {
+    if (!ticketId) return;
+    setActionLoading(true);
+    try {
+      const res = await axiosClient.post<ApiResponse<TicketDetailDto>>(
+        `/public/tickets/${ticketId}/cancel`,
+        { reason: 'Khach tu huy tren web' },
+        { headers: { 'X-Device-Token': getOrCreateDeviceToken() } },
+      );
+      setTicket(res.data.data);
+      setShowCancelModal(false);
+    } catch (err) {
+      setErrorMsg(extractApiError(err).message);
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
+  const renderBody = (t: TicketDetailDto) => {
     if (t.status === 'CALLED') {
       return (
         <section className="relative overflow-hidden rounded-2xl bg-gradient-to-br from-emerald-500 to-emerald-600 text-white shadow-lg px-5 py-7 flex flex-col items-center text-center gap-5">
@@ -65,26 +169,32 @@ export function LiveTrackingPage() {
           </div>
           <button
             type="button"
+            disabled={actionLoading || t.isAcknowledged}
+            onClick={handleAckArrival}
             className={`w-full min-h-[52px] px-6 py-3.5 rounded-xl font-display font-extrabold text-base tracking-wide shadow flex items-center justify-center gap-2 ${
-              t.isAcknowledged ? 'bg-emerald-950 text-white' : 'bg-white text-emerald-700'
+              t.isAcknowledged ? 'bg-emerald-950 text-white' : 'bg-white text-emerald-700 hover:bg-emerald-50'
             }`}
           >
             <Footprints className="h-5 w-5" />
-            <span>{t.isAcknowledged ? 'ĐÃ XÁC NHẬN ĐANG ĐẾN' : 'TÔI ĐANG ĐẾN'}</span>
+            <span>
+              {t.isAcknowledged ? 'ĐÃ BÁO NHÂN VIÊN (VUI LÒNG LẠI QUẦY)' : 'TÔI ĐANG ĐẾN / ĐÃ TỚI'}
+            </span>
           </button>
         </section>
       );
     }
 
     if (t.status === 'NO_SHOW') {
-      const mm = String(Math.floor(t.remainingSeconds / 60)).padStart(2, '0');
-      const ss = String(t.remainingSeconds % 60).padStart(2, '0');
+      const mm = String(Math.floor(remainingSeconds / 60)).padStart(2, '0');
+      const ss = String(remainingSeconds % 60).padStart(2, '0');
       return (
         <section className="rounded-2xl bg-gradient-to-br from-amber-500 to-amber-600 text-white shadow-lg p-5 flex flex-col items-center text-center gap-4">
           <Hourglass className="h-10 w-10" />
           <div>
             <h1 className="text-xl font-display font-extrabold uppercase">Bạn đang bị đánh dấu vắng mặt</h1>
-            <p className="text-xs text-amber-100 mt-1">Đã quá lượt gọi nhưng nhân viên chưa thấy bạn tại quầy</p>
+            <p className="text-xs text-amber-100 mt-1">
+              Nếu bạn đã quay lại cửa hàng, vui lòng xuất trình màn hình này cho nhân viên tại quầy để phục hồi lượt
+            </p>
           </div>
           <div className="w-full rounded-xl bg-white/15 py-3 px-4 flex flex-col items-center">
             <TicketBadge ticketNumber={t.ticketNumber} size="lg" />
@@ -102,6 +212,26 @@ export function LiveTrackingPage() {
       );
     }
 
+    if (t.status === 'COMPLETED') {
+      return (
+        <section className="rounded-2xl border border-emerald-200 dark:border-emerald-800 bg-white dark:bg-slate-900 p-6 text-center space-y-4">
+          <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-full bg-emerald-50 dark:bg-emerald-950/40 text-emerald-600">
+            <CheckCircle2 className="h-8 w-8" />
+          </div>
+          <h1 className="text-xl font-display font-black uppercase">Lượt phục vụ đã hoàn tất</h1>
+          <TicketBadge ticketNumber={t.ticketNumber} size="lg" />
+          <p className="text-xs text-slate-500">Cảm ơn bạn đã sử dụng dịch vụ tại {t.branchName}!</p>
+          <Link
+            to="/"
+            className="w-full h-11 rounded-xl bg-indigo-600 text-white font-semibold text-sm flex items-center justify-center gap-2"
+          >
+            <QrScannerIcon className="h-4 w-4" />
+            <span>Quay lại trang chủ</span>
+          </Link>
+        </section>
+      );
+    }
+
     if (t.status === 'CANCELLED' || t.status === 'EXPIRED') {
       return (
         <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 text-center space-y-4">
@@ -114,24 +244,25 @@ export function LiveTrackingPage() {
           <div className="line-through text-slate-400">
             <TicketBadge ticketNumber={t.ticketNumber} size="lg" />
           </div>
-          <button
-            type="button"
+          <Link
+            to="/"
             className="w-full h-12 rounded-xl bg-indigo-600 text-white font-semibold text-sm flex items-center justify-center gap-2"
           >
             <QrScannerIcon className="h-4 w-4" />
             <span>QUÉT MÃ LẤY SỐ MỚI</span>
-          </button>
+          </Link>
         </section>
       );
     }
 
     return (
       <>
-        {/* WAITING Hero Card */}
         <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-xs flex flex-col items-center text-center">
           <div className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-1 mb-3">
-            <span className="h-2 w-2 rounded-full bg-indigo-600 animate-pulse" />
-            <span className="text-[11px] font-medium text-slate-500">Trực tiếp • Cập nhật tự động</span>
+            <span className={`h-2 w-2 rounded-full ${connected ? 'bg-indigo-600 animate-pulse' : 'bg-amber-500'}`} />
+            <span className="text-[11px] font-medium text-slate-500">
+              {connected ? 'Trực tiếp • Cập nhật tự động' : 'Đang kết nối lại...'}
+            </span>
           </div>
           <span className="text-xs font-medium uppercase tracking-wider text-slate-400">Số thứ tự của bạn</span>
           <div className="my-2 text-slate-900 dark:text-white">
@@ -146,7 +277,6 @@ export function LiveTrackingPage() {
           </div>
         </section>
 
-        {/* Metrics */}
         <section className="grid grid-cols-2 gap-3">
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 text-center">
             <Users className="mx-auto h-5 w-5 text-indigo-600 mb-1.5" />
@@ -155,12 +285,13 @@ export function LiveTrackingPage() {
           </div>
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 text-center">
             <Clock className="mx-auto h-5 w-5 text-indigo-600 mb-1.5" />
-            <div className="text-xl font-bold font-display">~{t.estimatedWaitMinutes} phút</div>
+            <div className="text-xl font-bold font-display">
+              {t.estimatedWaitMinutes === null ? 'Tạm ngưng' : `~${t.estimatedWaitMinutes} phút`}
+            </div>
             <p className="text-[11px] text-slate-500 mt-0.5">Thời gian chờ ước tính</p>
           </div>
         </section>
 
-        {/* 4-Step Stepper */}
         <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
           <div className="flex items-center justify-between mb-4">
             <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">Tiến trình lượt chờ</span>
@@ -225,18 +356,15 @@ export function LiveTrackingPage() {
           <ThemeToggle />
         </header>
 
-        {ticket ? (
+        {loading ? (
+          <div className="py-12 text-center text-sm text-slate-500">Đang tải thông tin vé...</div>
+        ) : errorMsg ? (
+          <div className="rounded-2xl border border-rose-200 bg-rose-50 p-6 text-center text-xs text-rose-700">
+            {errorMsg}
+          </div>
+        ) : ticket ? (
           renderBody(ticket)
-        ) : (
-          <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-8 text-center space-y-3">
-            <Hourglass className="mx-auto h-10 w-10 text-indigo-600" />
-            <h1 className="font-display text-lg font-bold">Chưa có dữ liệu vé chờ</h1>
-            <p className="text-xs text-slate-500">
-              Mã tra cứu: <span className="font-mono font-semibold">{ticketId || '--'}</span>. Vui lòng kết nối API
-              <code className="mx-1 font-mono">/api/v1/public/tickets/{'{ticketId}'}</code> để hiển thị trạng thái vé thực tế.
-            </p>
-          </section>
-        )}
+        ) : null}
 
         {showCancelModal && (
           <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-4">
@@ -256,8 +384,9 @@ export function LiveTrackingPage() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setShowCancelModal(false)}
-                  className="py-2 rounded-lg bg-rose-600 text-white text-xs font-semibold"
+                  disabled={actionLoading}
+                  onClick={handleConfirmCancel}
+                  className="py-2 rounded-lg bg-rose-600 text-white text-xs font-semibold disabled:opacity-50"
                 >
                   Đồng ý hủy
                 </button>

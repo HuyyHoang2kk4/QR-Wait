@@ -1,4 +1,5 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
+import { Link } from 'react-router-dom';
 import {
   Plus,
   Edit3,
@@ -10,34 +11,32 @@ import {
   ListOrdered,
   Users,
   Clock,
+  Store,
+  ExternalLink,
 } from 'lucide-react';
 import { DashboardLayout } from '../../components/layout/DashboardLayout';
 import { TicketBadge } from '../../components/ui/TicketBadge';
-import { QueueStatus } from '../../lib/types';
+import { useBranchSelection } from '../../lib/useBranchSelection';
+import { axiosClient, extractApiError } from '../../lib/axiosClient';
+import { ApiResponse, CounterDto, QueueDto, QueueStatus, StaffQueueStateDto } from '../../lib/types';
 
-export interface QueueCardItem {
-  id: string;
-  name: string;
-  prefix: string;
-  avgServiceMinutes: number;
-  minPartySize: number;
-  maxPartySize: number;
-  status: QueueStatus;
+export interface QueueCardItem extends QueueDto {
   waitingCount: number;
   currentServingTicket: string | null;
-  nextWaitingTicket: string | null;
-  rotateQrOnSession: boolean;
 }
 
 /**
- * SCR-04: Quan ly Hang cho, Trang thai & Mo Phien moi Reset so ve 001
- * Tham chieu: Design/Stitch/SCR-04_Queue_Management.html
+ * SCR-04: Quan ly Hang cho, Quay phuc vu, Trang thai & Mo Phien moi Reset 001 (FR-008..011)
  */
 export function QueueManagementPage() {
-  const [queues] = useState<QueueCardItem[]>([]);
+  const { branches, selectedBranchId, setSelectedBranchId } = useBranchSelection();
+  const [queues, setQueues] = useState<QueueCardItem[]>([]);
+  const [counters, setCounters] = useState<CounterDto[]>([]);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [editingQueue, setEditingQueue] = useState<QueueCardItem | null>(null);
   const [resetTargetQueue, setResetTargetQueue] = useState<QueueCardItem | null>(null);
+  const [counterModalOpen, setCounterModalOpen] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const [formName, setFormName] = useState('');
   const [formPrefix, setFormPrefix] = useState('');
@@ -46,7 +45,45 @@ export function QueueManagementPage() {
   const [formMaxParty, setFormMaxParty] = useState(4);
   const [formRotateQr, setFormRotateQr] = useState(false);
 
+  const [counterName, setCounterName] = useState('');
+  const [counterQueueIds, setCounterQueueIds] = useState<string[]>([]);
+
+  const loadData = useCallback(async () => {
+    if (!selectedBranchId) {
+      setQueues([]);
+      setCounters([]);
+      return;
+    }
+    const [qRes, cRes] = await Promise.all([
+      axiosClient.get<ApiResponse<QueueDto[]>>(`/branches/${selectedBranchId}/queues`),
+      axiosClient.get<ApiResponse<CounterDto[]>>(`/branches/${selectedBranchId}/counters`),
+    ]);
+    const rawQueues = qRes.data.data;
+    setCounters(cRes.data.data);
+
+    const states = await Promise.all(
+      rawQueues.map((q) =>
+        axiosClient
+          .get<ApiResponse<StaffQueueStateDto>>(`/staff/queues/${q.id}/state`)
+          .then((r) => r.data.data)
+          .catch(() => null),
+      ),
+    );
+    setQueues(
+      rawQueues.map((q, idx) => ({
+        ...q,
+        waitingCount: states[idx]?.waitingList.length ?? 0,
+        currentServingTicket: states[idx]?.currentCounterTicket?.ticketNumber ?? null,
+      })),
+    );
+  }, [selectedBranchId]);
+
+  useEffect(() => {
+    loadData().catch(() => undefined);
+  }, [loadData]);
+
   const openCreateDrawer = () => {
+    setErrorMsg(null);
     setEditingQueue(null);
     setFormName('');
     setFormPrefix('');
@@ -58,6 +95,7 @@ export function QueueManagementPage() {
   };
 
   const openEditDrawer = (q: QueueCardItem) => {
+    setErrorMsg(null);
     setEditingQueue(q);
     setFormName(q.name);
     setFormPrefix(q.prefix);
@@ -68,39 +106,131 @@ export function QueueManagementPage() {
     setDrawerOpen(true);
   };
 
-  const handleSaveQueue = (e: React.FormEvent) => {
+  const handleSaveQueue = async (e: React.FormEvent) => {
     e.preventDefault();
-    // TODO: Ket noi POST /api/v1/branches/{branchId}/queues hoac PUT /api/v1/queues/{queueId}
-    setDrawerOpen(false);
+    if (!selectedBranchId) return;
+    setErrorMsg(null);
+    try {
+      if (editingQueue) {
+        await axiosClient.put(`/queues/${editingQueue.id}`, {
+          name: formName.trim(),
+          avgServiceMinutes: formAvgMin,
+          minPartySize: formMinParty,
+          maxPartySize: formMaxParty,
+          rotateQrOnSession: formRotateQr,
+        });
+      } else {
+        await axiosClient.post(`/branches/${selectedBranchId}/queues`, {
+          name: formName.trim(),
+          prefix: formPrefix.trim().toUpperCase(),
+          avgServiceMinutes: formAvgMin,
+          minPartySize: formMinParty,
+          maxPartySize: formMaxParty,
+          rotateQrOnSession: formRotateQr,
+        });
+      }
+      setDrawerOpen(false);
+      await loadData();
+    } catch (err) {
+      setErrorMsg(extractApiError(err).message);
+    }
+  };
+
+  const handleStatusChange = async (queueId: string, status: QueueStatus) => {
+    setErrorMsg(null);
+    try {
+      await axiosClient.patch(`/queues/${queueId}/status`, { status });
+      await loadData();
+    } catch (err) {
+      setErrorMsg(extractApiError(err).message);
+    }
+  };
+
+  const handleConfirmReset = async () => {
+    if (!resetTargetQueue) return;
+    setErrorMsg(null);
+    try {
+      await axiosClient.post(`/queues/${resetTargetQueue.id}/sessions/reset`, {
+        confirmExpirePending: true,
+      });
+      setResetTargetQueue(null);
+      await loadData();
+    } catch (err) {
+      setErrorMsg(extractApiError(err).message);
+    }
+  };
+
+  const openCounterModal = () => {
+    setErrorMsg(null);
+    setCounterName(`Quầy 0${counters.length + 1}`);
+    setCounterQueueIds(queues.map((q) => q.id));
+    setCounterModalOpen(true);
+  };
+
+  const handleCreateCounter = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedBranchId) return;
+    setErrorMsg(null);
+    try {
+      await axiosClient.post(`/branches/${selectedBranchId}/counters`, {
+        name: counterName.trim(),
+        isActive: true,
+        queueIds: counterQueueIds,
+      });
+      setCounterModalOpen(false);
+      await loadData();
+    } catch (err) {
+      setErrorMsg(extractApiError(err).message);
+    }
   };
 
   return (
-    <DashboardLayout>
+    <DashboardLayout
+      branches={branches}
+      selectedBranchId={selectedBranchId}
+      onBranchChange={setSelectedBranchId}
+    >
       <div className="flex flex-col gap-6">
-        {/* Header */}
         <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
           <div>
             <span className="text-xs font-semibold uppercase tracking-wider text-indigo-600">
               Cấu hình &amp; Vận hành dịch vụ
             </span>
             <h1 className="mt-1 font-display text-2xl lg:text-3xl font-bold tracking-tight">
-              Quản lý Hàng chờ
+              Quản lý Hàng chờ &amp; Quầy phục vụ
             </h1>
             <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-              Thiết lập phân luồng khách hàng, tiền tố số vé, giới hạn quy mô nhóm và mở phiên làm việc mới.
+              Thiết lập phân luồng khách hàng, tiền tố số vé, quầy phục vụ và mở phiên làm việc mới.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={openCreateDrawer}
-            className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-indigo-700 transition-colors shrink-0"
-          >
-            <Plus className="h-4 w-4" />
-            <span>Tạo hàng chờ mới</span>
-          </button>
+          <div className="flex flex-wrap gap-2.5 shrink-0">
+            <button
+              type="button"
+              disabled={!selectedBranchId}
+              onClick={openCounterModal}
+              className="inline-flex items-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-4 py-2.5 text-sm font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50"
+            >
+              <Store className="h-4 w-4 text-indigo-600" />
+              <span>+ Tạo quầy ({counters.length})</span>
+            </button>
+            <button
+              type="button"
+              disabled={!selectedBranchId}
+              onClick={openCreateDrawer}
+              className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-indigo-700 disabled:opacity-50 transition-colors"
+            >
+              <Plus className="h-4 w-4" />
+              <span>Tạo hàng chờ mới</span>
+            </button>
+          </div>
         </div>
 
-        {/* Summary Bar */}
+        {errorMsg && (
+          <div className="rounded-xl border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 px-4 py-3 text-xs font-medium text-rose-700 dark:text-rose-300">
+            {errorMsg}
+          </div>
+        )}
+
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 flex items-center gap-3.5">
             <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-indigo-50 dark:bg-indigo-950 text-indigo-600">
@@ -127,13 +257,14 @@ export function QueueManagementPage() {
               <Clock className="h-5 w-5" />
             </div>
             <div>
-              <div className="text-xs text-slate-500 uppercase font-medium">Cơ chế Reset vé</div>
-              <div className="text-sm font-bold">Mở phiên mới (Thủ công về 001)</div>
+              <div className="text-xs text-slate-500 uppercase font-medium">Quầy đang cấu hình</div>
+              <div className="text-sm font-bold">
+                {counters.length > 0 ? counters.map((c) => c.name).join(', ') : 'Chưa tạo quầy'}
+              </div>
             </div>
           </div>
         </div>
 
-        {/* Queue Grid or Clean Empty State */}
         {queues.length > 0 ? (
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
             {queues.map((q) => (
@@ -148,11 +279,20 @@ export function QueueManagementPage() {
                       <span className="font-mono font-bold text-sm px-2.5 py-1 rounded-lg bg-indigo-50 dark:bg-indigo-950 text-indigo-600">
                         [{q.prefix}]
                       </span>
-                      <span className="rounded-full bg-emerald-50 dark:bg-emerald-950/50 px-2.5 py-0.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300">
-                        {q.status}
-                      </span>
+                      <select
+                        value={q.status}
+                        onChange={(e) => handleStatusChange(q.id, e.target.value as QueueStatus)}
+                        className="rounded-full bg-emerald-50 dark:bg-emerald-950/50 px-2.5 py-1 text-xs font-semibold text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800"
+                      >
+                        <option value="OPEN">OPEN</option>
+                        <option value="PAUSED">PAUSED</option>
+                        <option value="CLOSED">CLOSED</option>
+                      </select>
                     </div>
                     <h2 className="text-lg font-bold font-display">{q.name}</h2>
+                    <p className="text-xs text-slate-500 mt-1">
+                      Nhóm {q.minPartySize}–{q.maxPartySize} người • TB {q.avgServiceMinutes}p/lượt
+                    </p>
                     <div className="mt-4 rounded-xl bg-slate-50 dark:bg-slate-800 p-3 flex items-center justify-between">
                       <div>
                         <span className="text-[11px] uppercase text-slate-400 block">Đang phục vụ</span>
@@ -179,14 +319,23 @@ export function QueueManagementPage() {
                         <Edit3 className="h-3.5 w-3.5" />
                         <span>Chỉnh sửa</span>
                       </button>
-                      <button
-                        type="button"
+                      <Link
+                        to={`/qr-studio?queueId=${q.id}`}
                         className="h-9 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold flex items-center justify-center gap-1.5 hover:bg-slate-50 dark:hover:bg-slate-800"
                       >
                         <QrCode className="h-3.5 w-3.5" />
                         <span>Poster QR</span>
-                      </button>
+                      </Link>
                     </div>
+                    <a
+                      href={`/c/${q.qrToken}`}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="h-9 w-full rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/30 text-xs font-semibold text-indigo-700 dark:text-indigo-300 flex items-center justify-center gap-1.5 hover:bg-indigo-100"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" />
+                      <span>Mở trang Khách lấy số (/c/...)</span>
+                    </a>
                     <button
                       type="button"
                       onClick={() => setResetTargetQueue(q)}
@@ -203,16 +352,18 @@ export function QueueManagementPage() {
         ) : (
           <div className="rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 p-12 text-center">
             <ListOrdered className="mx-auto h-10 w-10 text-slate-400 mb-3" />
-            <h2 className="font-display text-base font-bold">Chưa có hàng chờ nào được thiết lập</h2>
+            <h2 className="font-display text-base font-bold">
+              {selectedBranchId ? 'Chưa có hàng chờ nào được thiết lập' : 'Chưa có chi nhánh nào được chọn'}
+            </h2>
             <p className="mt-1 text-xs text-slate-500 max-w-md mx-auto">
-              Bấm nút <strong>"Tạo hàng chờ mới"</strong> ở góc trên bên phải để cấu hình tiền tố số vé (ví dụ A, B, VIP)
-              và giới hạn quy mô nhóm khách.
+              {selectedBranchId
+                ? 'Bấm nút "Tạo hàng chờ mới" ở góc trên bên phải để cấu hình tiền tố số vé (ví dụ A, B, VIP) và giới hạn quy mô nhóm khách.'
+                : 'Vui lòng tạo chi nhánh ở Tổng quan hoặc Cài đặt trước khi tạo hàng chờ.'}
             </p>
           </div>
         )}
       </div>
 
-      {/* Slide-over Create/Edit Drawer */}
       {drawerOpen && (
         <div className="fixed inset-0 z-50 flex justify-end bg-slate-900/40 backdrop-blur-xs">
           <div className="w-full max-w-md bg-white dark:bg-slate-900 h-full shadow-2xl flex flex-col border-l border-slate-200 dark:border-slate-800">
@@ -325,7 +476,74 @@ export function QueueManagementPage() {
         </div>
       )}
 
-      {/* Confirm Reset Session Modal */}
+      {counterModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4 shadow-xl">
+            <div className="flex items-center justify-between">
+              <h3 className="font-display font-bold text-base">Tạo Quầy phục vụ mới</h3>
+              <button type="button" onClick={() => setCounterModalOpen(false)} className="text-slate-400">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <form onSubmit={handleCreateCounter} className="space-y-4">
+              <div>
+                <label className="block text-xs font-semibold mb-1">Tên quầy *</label>
+                <input
+                  type="text"
+                  required
+                  value={counterName}
+                  onChange={(e) => setCounterName(e.target.value)}
+                  placeholder="Quầy 01"
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
+                />
+              </div>
+              <div>
+                <span className="block text-xs font-semibold mb-1.5">Hàng chờ quầy này phục vụ</span>
+                <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                  {queues.map((q) => (
+                    <label
+                      key={q.id}
+                      className="flex items-center gap-2.5 text-xs p-2 rounded-lg border border-slate-200 dark:border-slate-800 cursor-pointer"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={counterQueueIds.includes(q.id)}
+                        onChange={(e) =>
+                          setCounterQueueIds((prev) =>
+                            e.target.checked ? [...prev, q.id] : prev.filter((id) => id !== q.id),
+                          )
+                        }
+                      />
+                      <span>
+                        [{q.prefix}] {q.name}
+                      </span>
+                    </label>
+                  ))}
+                  {queues.length === 0 && (
+                    <p className="text-xs text-slate-400">Hãy tạo ít nhất 1 hàng chờ để gán cho quầy.</p>
+                  )}
+                </div>
+              </div>
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setCounterModalOpen(false)}
+                  className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold"
+                >
+                  Đóng
+                </button>
+                <button
+                  type="submit"
+                  className="px-5 py-2 rounded-xl bg-indigo-600 text-white text-xs font-semibold hover:bg-indigo-700"
+                >
+                  Tạo quầy
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
       {resetTargetQueue && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
           <div className="w-full max-w-sm rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4">
@@ -347,7 +565,7 @@ export function QueueManagementPage() {
               </button>
               <button
                 type="button"
-                onClick={() => setResetTargetQueue(null)}
+                onClick={handleConfirmReset}
                 className="px-4 py-2 rounded-lg bg-amber-600 text-white text-xs font-semibold"
               >
                 Xác nhận Reset

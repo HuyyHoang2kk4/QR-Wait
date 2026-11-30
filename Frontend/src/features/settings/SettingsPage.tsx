@@ -1,37 +1,65 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   Users,
   Tv,
   UserPlus,
   Search,
   Copy,
-  RefreshCw,
   Mic,
   Upload,
   X,
   BellRing,
 } from 'lucide-react';
 import { DashboardLayout } from '../../components/layout/DashboardLayout';
-import { UserRole, UserSummary } from '../../lib/types';
+import { useBranchSelection } from '../../lib/useBranchSelection';
+import { axiosClient, extractApiError } from '../../lib/axiosClient';
+import { ApiResponse, OrganizationDto, UserRole, UserSummary } from '../../lib/types';
 
 type SettingsTab = 'team' | 'display';
 
 /**
- * SCR-11: Cai dat He thong, Thanh vien & Man hinh TV / Am thanh TTS
- * Tham chieu: Design/Stitch/SCR-11_Settings_Team.html & SRS v1.2 (Khong gom M11 API Keys/Webhooks)
+ * SCR-11: Cai dat He thong, Thanh vien & Man hinh TV / Am thanh TTS (FR-003..005, FR-036)
  */
 export function SettingsPage() {
+  const { branches, selectedBranch, selectedBranchId, setSelectedBranchId, reloadBranches } =
+    useBranchSelection();
+
   const [activeTab, setActiveTab] = useState<SettingsTab>('team');
-  const [members] = useState<UserSummary[]>([]);
+  const [members, setMembers] = useState<UserSummary[]>([]);
+  const [org, setOrg] = useState<OrganizationDto | null>(null);
+  const [orgNameInput, setOrgNameInput] = useState('');
+  const [orgTimezoneInput, setOrgTimezoneInput] = useState('Asia/Ho_Chi_Minh');
   const [searchTerm, setSearchTerm] = useState('');
-  const [screenUrl] = useState<string | null>(null);
   const [ttsEnabled, setTtsEnabled] = useState(true);
   const [addModalOpen, setAddModalOpen] = useState(false);
+  const [feedback, setFeedback] = useState<string | null>(null);
 
   const [newName, setNewName] = useState('');
   const [newEmail, setNewEmail] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [newRole, setNewRole] = useState<UserRole>('STAFF');
+  const [newBranchIds, setNewBranchIds] = useState<string[]>([]);
+
+  const loadSettingsData = useCallback(async () => {
+    const [usersRes, orgRes] = await Promise.all([
+      axiosClient.get<ApiResponse<UserSummary[]>>('/users'),
+      axiosClient.get<ApiResponse<OrganizationDto>>('/organization'),
+    ]);
+    setMembers(usersRes.data.data);
+    setOrg(orgRes.data.data);
+    setOrgNameInput(orgRes.data.data.name);
+    setOrgTimezoneInput(orgRes.data.data.timezone);
+  }, []);
+
+  useEffect(() => {
+    loadSettingsData().catch(() => undefined);
+  }, [loadSettingsData]);
+
+  useEffect(() => {
+    if (selectedBranch) {
+      setTtsEnabled(selectedBranch.ttsEnabled);
+    }
+  }, [selectedBranch]);
 
   const filteredMembers = members.filter(
     (m) =>
@@ -39,29 +67,110 @@ export function SettingsPage() {
       m.email.toLowerCase().includes(searchTerm.toLowerCase()),
   );
 
-  const handleCreateMember = (e: React.FormEvent) => {
+  const openAddModal = () => {
+    setFeedback(null);
+    setNewBranchIds(selectedBranchId ? [selectedBranchId] : branches.map((b) => b.id));
+    setAddModalOpen(true);
+  };
+
+  const handleCreateMember = async (e: React.FormEvent) => {
     e.preventDefault();
-    // TODO: Ket noi POST /api/v1/users (tao truc tiep khong qua email kich hoat - FR-003)
-    setAddModalOpen(false);
-    setNewName('');
-    setNewEmail('');
-    setNewPassword('');
+    setFeedback(null);
+    try {
+      await axiosClient.post('/users', {
+        displayName: newName.trim(),
+        email: newEmail.trim(),
+        password: newPassword,
+        role: newRole,
+        branchIds: newBranchIds,
+      });
+      setAddModalOpen(false);
+      setNewName('');
+      setNewEmail('');
+      setNewPassword('');
+      setFeedback('Đã tạo tài khoản nhân sự thành công.');
+      await loadSettingsData();
+    } catch (err) {
+      setFeedback(extractApiError(err).message);
+    }
+  };
+
+  const handleToggleUserStatus = async (member: UserSummary) => {
+    setFeedback(null);
+    try {
+      await axiosClient.patch(`/users/${member.id}/status`, { isActive: !member.isActive });
+      await loadSettingsData();
+    } catch (err) {
+      setFeedback(extractApiError(err).message);
+    }
+  };
+
+  const handleToggleTts = async (enabled: boolean) => {
+    if (!selectedBranchId) return;
+    setTtsEnabled(enabled);
+    try {
+      await axiosClient.patch(`/branches/${selectedBranchId}/tts`, { ttsEnabled: enabled });
+      await reloadBranches();
+      setFeedback('Đã cập nhật cấu hình giọng đọc TTS cho chi nhánh.');
+    } catch (err) {
+      setFeedback(extractApiError(err).message);
+    }
+  };
+
+  const handleSaveOrg = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFeedback(null);
+    try {
+      await axiosClient.put('/organization', {
+        name: orgNameInput.trim(),
+        timezone: orgTimezoneInput.trim(),
+      });
+      setFeedback('Đã cập nhật hồ sơ doanh nghiệp.');
+      await loadSettingsData();
+    } catch (err) {
+      setFeedback(extractApiError(err).message);
+    }
+  };
+
+  const handleLogoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setFeedback(null);
+    const formData = new FormData();
+    formData.append('file', file);
+    try {
+      await axiosClient.post('/organization/logo', formData, {
+        headers: { 'Content-Type': 'multipart/form-data' },
+      });
+      setFeedback('Đã tải lên Logo tổ chức thành công.');
+      await loadSettingsData();
+    } catch (err) {
+      setFeedback(extractApiError(err).message);
+    }
   };
 
   return (
-    <DashboardLayout>
+    <DashboardLayout
+      branches={branches}
+      selectedBranchId={selectedBranchId}
+      onBranchChange={setSelectedBranchId}
+    >
       <div className="flex flex-col gap-6">
-        {/* Header */}
         <div>
           <h1 className="font-display text-2xl lg:text-3xl font-bold tracking-tight">
             Cài đặt &amp; Quản lý Đội ngũ
           </h1>
           <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-            Quản lý tài khoản nhân viên, cấu hình Secret URL màn hình TV Display, giọng đọc TTS và Logo thương hiệu.
+            Quản lý tài khoản nhân viên, cấu hình giọng đọc TTS và hồ sơ thương hiệu.
           </p>
         </div>
 
-        {/* 2 Active Tabs (M11 API Keys & Webhooks da tam dung theo BRD v1.3) */}
+        {feedback && (
+          <div className="rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50 dark:bg-indigo-950/40 px-4 py-3 text-xs font-medium text-indigo-700 dark:text-indigo-300">
+            {feedback}
+          </div>
+        )}
+
         <div className="inline-flex flex-wrap gap-2 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-1.5 self-start">
           <button
             type="button"
@@ -85,11 +194,10 @@ export function SettingsPage() {
             }`}
           >
             <Tv className="h-4 w-4" />
-            <span>Chi nhánh, TV Display &amp; TTS</span>
+            <span>Hồ sơ Tổ chức &amp; TTS</span>
           </button>
         </div>
 
-        {/* Tab 1: Team */}
         {activeTab === 'team' && (
           <div className="space-y-5">
             <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
@@ -105,7 +213,7 @@ export function SettingsPage() {
               </div>
               <button
                 type="button"
-                onClick={() => setAddModalOpen(true)}
+                onClick={openAddModal}
                 className="inline-flex items-center justify-center gap-2 rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700"
               >
                 <UserPlus className="h-4 w-4" />
@@ -137,9 +245,15 @@ export function SettingsPage() {
                             {m.isActive ? 'Đang hoạt động' : 'Đã tạm khóa'}
                           </td>
                           <td className="py-3.5 px-5 text-right text-xs">
-                            <button type="button" className="text-indigo-600 font-semibold hover:underline">
-                              {m.isActive ? 'Khóa tài khoản' : 'Mở khóa'}
-                            </button>
+                            {m.role !== 'OWNER' && (
+                              <button
+                                type="button"
+                                onClick={() => handleToggleUserStatus(m)}
+                                className="text-indigo-600 font-semibold hover:underline"
+                              >
+                                {m.isActive ? 'Khóa tài khoản' : 'Mở khóa'}
+                              </button>
+                            )}
                           </td>
                         </tr>
                       ))}
@@ -150,50 +264,44 @@ export function SettingsPage() {
                 <div className="py-12 text-center text-slate-400">
                   <Users className="mx-auto h-9 w-9 mb-2 opacity-40" />
                   <p className="text-sm font-semibold text-slate-600 dark:text-slate-300">Chưa có thành viên nào</p>
-                  <p className="text-xs mt-1">
-                    Bấm <strong>"+ Thêm thành viên mới"</strong> để cấp tài khoản Manager hoặc Staff đăng nhập ngay.
-                  </p>
                 </div>
               )}
             </div>
           </div>
         )}
 
-        {/* Tab 2: Branch, TV Display & TTS */}
         {activeTab === 'display' && (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
             <div className="lg:col-span-7 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-5">
-              <div>
-                <h2 className="font-display text-lg font-bold">Liên kết hiển thị TV sảnh chờ (Secret URL)</h2>
-                <p className="text-xs text-slate-500 mt-1 leading-relaxed">
-                  Mở đường dẫn này trên trình duyệt Smart TV để trình chiếu số đang phục vụ (chỉ đọc, không cần đăng nhập).
-                </p>
-              </div>
-
-              <div className="flex items-center gap-2 p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950">
-                <input
-                  readOnly
-                  value={screenUrl || 'Chưa tạo Screen Token cho chi nhánh'}
-                  className="flex-1 bg-transparent text-xs font-mono focus:outline-none"
-                />
+              <form onSubmit={handleSaveOrg} className="space-y-3.5">
+                <h2 className="font-display text-lg font-bold">Thông tin Tổ chức ({org?.name})</h2>
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Tên doanh nghiệp</label>
+                  <input
+                    type="text"
+                    required
+                    value={orgNameInput}
+                    onChange={(e) => setOrgNameInput(e.target.value)}
+                    className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Múi giờ (IANA Timezone)</label>
+                  <input
+                    type="text"
+                    required
+                    value={orgTimezoneInput}
+                    onChange={(e) => setOrgTimezoneInput(e.target.value)}
+                    className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-sm font-mono"
+                  />
+                </div>
                 <button
-                  type="button"
-                  disabled={!screenUrl}
-                  onClick={() => screenUrl && navigator.clipboard.writeText(screenUrl)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-semibold disabled:opacity-50"
+                  type="submit"
+                  className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700"
                 >
-                  <Copy className="h-3.5 w-3.5" />
-                  <span>Sao chép</span>
+                  Lưu hồ sơ tổ chức
                 </button>
-              </div>
-
-              <button
-                type="button"
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800"
-              >
-                <RefreshCw className="h-3.5 w-3.5" />
-                <span>Sinh / Tạo lại Secret URL mới</span>
-              </button>
+              </form>
 
               <div className="pt-4 border-t border-slate-100 dark:border-slate-800 space-y-3">
                 <div className="flex items-center justify-between">
@@ -210,37 +318,46 @@ export function SettingsPage() {
                     <div>
                       <div className="text-xs font-semibold">Giọng đọc Text-to-Speech (TTS Tiếng Việt)</div>
                       <div className="text-[11px] text-slate-500">
-                        Đọc tuần tự: "Xin mời khách hàng số..., đến Quầy..." qua Audio Queue
+                        Đồng bộ tức thì qua WebSocket tới TV Display của chi nhánh đang chọn
                       </div>
                     </div>
                   </div>
                   <input
                     type="checkbox"
                     checked={ttsEnabled}
-                    onChange={(e) => setTtsEnabled(e.target.checked)}
+                    onChange={(e) => handleToggleTts(e.target.checked)}
                     className="h-5 w-5 rounded text-indigo-600"
                   />
                 </label>
+
+                <div className="flex items-center gap-2 p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs text-slate-500">
+                  <Copy className="h-3.5 w-3.5 shrink-0" />
+                  <span>Secret URL TV Display (M8) sẽ cấp trực tiếp tại đây sau khi hoàn thiện Module M8.</span>
+                </div>
               </div>
             </div>
 
-            {/* Logo Upload */}
             <div className="lg:col-span-5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4">
               <h2 className="font-display text-base font-bold">Logo tổ chức trên TV &amp; Check-in</h2>
-              <p className="text-xs text-slate-500">
-                Hỗ trợ JPG, PNG, SVG tối đa 2MB. Lưu trữ trên Cloud Object Storage.
-              </p>
+              <p className="text-xs text-slate-500">Hỗ trợ JPG, PNG, SVG tối đa 2MB.</p>
+              {org?.logoUrl && (
+                <div className="text-xs font-mono text-indigo-600 break-all">Logo hiện tại: {org.logoUrl}</div>
+              )}
               <label className="flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-slate-300 dark:border-slate-700 p-8 text-center cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/50">
                 <Upload className="h-6 w-6 text-indigo-600" />
                 <span className="text-xs font-semibold">Chọn ảnh Logo để tải lên</span>
-                <input type="file" accept="image/png,image/jpeg,image/svg+xml" className="hidden" />
+                <input
+                  type="file"
+                  accept="image/png,image/jpeg,image/svg+xml"
+                  onChange={handleLogoUpload}
+                  className="hidden"
+                />
               </label>
             </div>
           </div>
         )}
       </div>
 
-      {/* Add Member Modal */}
       {addModalOpen && (
         <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
           <div className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-xl">
@@ -274,11 +391,11 @@ export function SettingsPage() {
                 />
               </div>
               <div>
-                <label className="block text-xs font-semibold mb-1">Mật khẩu ban đầu (tối thiểu 6 ký tự) *</label>
+                <label className="block text-xs font-semibold mb-1">Mật khẩu (tối thiểu 8 ký tự, gồm chữ &amp; số) *</label>
                 <input
                   type="password"
                   required
-                  minLength={6}
+                  minLength={8}
                   value={newPassword}
                   onChange={(e) => setNewPassword(e.target.value)}
                   placeholder="••••••••"
@@ -295,6 +412,25 @@ export function SettingsPage() {
                   <option value="STAFF">Nhân viên trực quầy (STAFF)</option>
                   <option value="MANAGER">Quản lý chi nhánh (MANAGER)</option>
                 </select>
+              </div>
+              <div>
+                <span className="block text-xs font-semibold mb-1">Chi nhánh phân công *</span>
+                <div className="space-y-1 max-h-32 overflow-y-auto">
+                  {branches.map((b) => (
+                    <label key={b.id} className="flex items-center gap-2 text-xs">
+                      <input
+                        type="checkbox"
+                        checked={newBranchIds.includes(b.id)}
+                        onChange={(e) =>
+                          setNewBranchIds((prev) =>
+                            e.target.checked ? [...prev, b.id] : prev.filter((id) => id !== b.id),
+                          )
+                        }
+                      />
+                      <span>{b.name}</span>
+                    </label>
+                  ))}
+                </div>
               </div>
               <div className="pt-2 flex justify-end gap-2">
                 <button
