@@ -1,19 +1,13 @@
-import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { Client, IMessage, StompSubscription } from '@stomp/stompjs';
 import SockJS from 'sockjs-client';
-
-interface WebSocketContextValue {
-  connected: boolean;
-  subscribe: (topic: string, handler: (payload: unknown) => void) => () => void;
-}
+import { WebSocketContext } from './contextRegistry';
 
 interface PendingEntry {
   topic: string;
   handler: (payload: unknown) => void;
   stompSub: StompSubscription | null;
 }
-
-const WebSocketContext = createContext<WebSocketContextValue | undefined>(undefined);
 
 /**
  * Quan ly ket noi STOMP WebSocket voi auto-reconnect 3 giay (NFR-005)

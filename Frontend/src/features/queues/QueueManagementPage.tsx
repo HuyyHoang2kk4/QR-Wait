@@ -36,6 +36,7 @@ export function QueueManagementPage() {
   const [editingQueue, setEditingQueue] = useState<QueueCardItem | null>(null);
   const [resetTargetQueue, setResetTargetQueue] = useState<QueueCardItem | null>(null);
   const [counterModalOpen, setCounterModalOpen] = useState(false);
+  const [editingCounter, setEditingCounter] = useState<CounterDto | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const [formName, setFormName] = useState('');
@@ -160,23 +161,38 @@ export function QueueManagementPage() {
     }
   };
 
-  const openCounterModal = () => {
+  const openCounterModal = (counter?: CounterDto) => {
     setErrorMsg(null);
-    setCounterName(`Quầy 0${counters.length + 1}`);
-    setCounterQueueIds(queues.map((q) => q.id));
+    if (counter) {
+      setEditingCounter(counter);
+      setCounterName(counter.name);
+      setCounterQueueIds(counter.queueIds);
+    } else {
+      setEditingCounter(null);
+      setCounterName(`Quầy 0${counters.length + 1}`);
+      setCounterQueueIds(queues.map((q) => q.id));
+    }
     setCounterModalOpen(true);
   };
 
-  const handleCreateCounter = async (e: React.FormEvent) => {
+  const handleSaveCounter = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedBranchId) return;
     setErrorMsg(null);
     try {
-      await axiosClient.post(`/branches/${selectedBranchId}/counters`, {
-        name: counterName.trim(),
-        isActive: true,
-        queueIds: counterQueueIds,
-      });
+      if (editingCounter) {
+        await axiosClient.put(`/counters/${editingCounter.id}`, {
+          name: counterName.trim(),
+          isActive: editingCounter.isActive,
+          queueIds: counterQueueIds,
+        });
+      } else {
+        await axiosClient.post(`/branches/${selectedBranchId}/counters`, {
+          name: counterName.trim(),
+          isActive: true,
+          queueIds: counterQueueIds,
+        });
+      }
       setCounterModalOpen(false);
       await loadData();
     } catch (err) {
@@ -207,7 +223,7 @@ export function QueueManagementPage() {
             <button
               type="button"
               disabled={!selectedBranchId}
-              onClick={openCounterModal}
+              onClick={() => openCounterModal()}
               className="inline-flex items-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-4 py-2.5 text-sm font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50"
             >
               <Store className="h-4 w-4 text-indigo-600" />
@@ -257,9 +273,22 @@ export function QueueManagementPage() {
               <Clock className="h-5 w-5" />
             </div>
             <div>
-              <div className="text-xs text-slate-500 uppercase font-medium">Quầy đang cấu hình</div>
-              <div className="text-sm font-bold">
-                {counters.length > 0 ? counters.map((c) => c.name).join(', ') : 'Chưa tạo quầy'}
+              <div className="text-xs text-slate-500 uppercase font-medium">Quầy đang cấu hình (bấm để sửa)</div>
+              <div className="mt-1 flex flex-wrap gap-1.5">
+                {counters.length > 0 ? (
+                  counters.map((c) => (
+                    <button
+                      key={c.id}
+                      type="button"
+                      onClick={() => openCounterModal(c)}
+                      className="rounded-lg border border-slate-200 dark:border-slate-700 px-2 py-0.5 text-xs font-semibold hover:border-indigo-500 hover:text-indigo-600"
+                    >
+                      {c.name} ({c.queueIds.length})
+                    </button>
+                  ))
+                ) : (
+                  <span className="text-sm font-bold">Chưa tạo quầy</span>
+                )}
               </div>
             </div>
           </div>
@@ -480,12 +509,14 @@ export function QueueManagementPage() {
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
           <div className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4 shadow-xl">
             <div className="flex items-center justify-between">
-              <h3 className="font-display font-bold text-base">Tạo Quầy phục vụ mới</h3>
+              <h3 className="font-display font-bold text-base">
+                {editingCounter ? `Chỉnh sửa ${editingCounter.name}` : 'Tạo Quầy phục vụ mới'}
+              </h3>
               <button type="button" onClick={() => setCounterModalOpen(false)} className="text-slate-400">
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <form onSubmit={handleCreateCounter} className="space-y-4">
+            <form onSubmit={handleSaveCounter} className="space-y-4">
               <div>
                 <label className="block text-xs font-semibold mb-1">Tên quầy *</label>
                 <input
@@ -536,7 +567,7 @@ export function QueueManagementPage() {
                   type="submit"
                   className="px-5 py-2 rounded-xl bg-indigo-600 text-white text-xs font-semibold hover:bg-indigo-700"
                 >
-                  Tạo quầy
+                  {editingCounter ? 'Lưu quầy' : 'Tạo quầy'}
                 </button>
               </div>
             </form>
